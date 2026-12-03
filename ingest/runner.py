@@ -134,8 +134,9 @@ def run_once(commit=True, after=AFTER_FLOOR, log=print):
                     log(f"[ingest:{tag}] ERROR on msg {mid}: {type(e).__name__}: {e}")
                     msg_l = str(e).lower()
                     if any(k in msg_l for k in ("credit balance", "rate_limit", "overloaded", "not supported for this model",
-                                                "thinking", "invalid model", "not_found_error")):
-                        # our side (no API credits / throttled): leave the message unprocessed so
+                                                "thinking", "invalid model", "not_found_error",
+                                                "authentication_error", "invalid x-api-key", "permission_error")):
+                        # our side (no API credits / throttled / dead or revoked key): leave the message unprocessed so
                         # it is retried next cycle, and stop burning the rest of the batch
                         s["api_blocked"] = True
                         log(f"[ingest:{tag}] API unavailable; leaving {mid} and the rest of this batch for the next cycle")
@@ -152,7 +153,7 @@ def run_once(commit=True, after=AFTER_FLOOR, log=print):
                 import json
                 conn.execute("UPDATE job_runs SET finished_at=now(), status=%s, counts=%s::jsonb, message=%s WHERE id=%s",
                              ("error" if s.get("api_blocked") else "warn" if s["errors"] else "ok", json.dumps(s),
-                              "Anthropic API unavailable (credits or rate limit); messages left for retry" if s.get("api_blocked") else None, run_id))
+                              "Anthropic API unavailable (credits, rate limit or invalid key); messages left for retry" if s.get("api_blocked") else None, run_id))
                 conn.commit()
             except Exception as e:
                 conn.rollback(); log(f"[ingest] job_runs update failed: {e}")
