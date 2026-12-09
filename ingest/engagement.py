@@ -15,9 +15,15 @@ Rules:
 - Sticky terminal states (passed / lost / under_contract) are NEVER flipped — they're flagged
   once (engaged-but-<status>) so the contradiction surfaces, and left for Ben to resolve.
 - Package members are skipped: a package's status is governed at the package level.
+- Merged duplicates and rows with no usable address or city are skipped (12/9/26).
+- One thread can carry several properties (a broker listing four deals, Ben answering about
+  one). The classifier is told which property to judge, and when a thread maps to more than
+  one listing, a listing is only promoted if Ben's own words name its address (12/9/26: the
+  12/3 backlog re-parse promoted every property in Tyler Haugh's threads to loi_sent).
 - Every change is logged to listing_history (via freshness.set_status).
 """
 import os
+import re
 
 from ingest import gmail_client as gc, freshness, model_opts
 from ingest.parsers import _client
@@ -36,7 +42,9 @@ SYSTEM = ("You classify a multifamily investor's OWN outbound emails to a broker
           "stage. Judge only what the buyer's words commit him to. A reply is NOT automatically "
           "interest — he may be declining.")
 PROMPT = """Below are the messages the BUYER (a multifamily investor) sent in one deal thread.
-Output the FURTHEST stage his words imply, as exactly one lowercase label:
+Judge ONLY what he says about this property: {prop}. The thread may cover other properties;
+ignore anything he says about those. If his messages say nothing about this property, output pass.
+Output the FURTHEST stage his words imply for it, as exactly one lowercase label:
 
 - loi_sent: he has made or is submitting an offer / LOI, named a price or terms, or says he
   wants to "finalize an offer", "put in an offer", "submit an LOI", or is negotiating price.
@@ -119,7 +127,26 @@ def bens_sent_text(svc, thread_id, max_chars=4000, broker_email=None):
     return "\n---\n".join(parts)[:max_chars]
 
 
-def infer_stage(text, model=None):
+def _blank(v):
+    return not (v or "").strip() or (v or "").strip().lower() == "unknown"
+
+
+def mentions_property(text, address):
+    """True if Ben's text names this property: its house number and street name both appear
+    ('371 Manchester St' matches '371 Manchester'). Used when one thread maps to several
+    listings, so a reply about one deal can't promote the others."""
+    m = re.match(r"\s*(\d+)", address or "")
+    if not m:
+        return False
+    street = re.sub(r"^\s*\d+[a-zA-Z]?(?:\s*-\s*\d+[a-zA-Z]?)?\s+", "", address)
+    word = (re.findall(r"[A-Za-z]{3,}", street) or [None])[0]
+    if not word:
+        return False
+    t = (text or "").lower()
+    return bool(re.search(rf"\b{m.group(1)}\b", t)) and word.lower() in t
+
+
+def infer_stage(text, model=None, prop="the property in this thread"):
     """Classify Ben's sent text into a stage label, or None to NOT promote (nothing to read,
     or he's declining the deal — a reply is not automatically interest)."""
     if not (text or "").strip():
@@ -127,7 +154,8 @@ def infer_stage(text, model=None):
     model = model_opts.classify_model(model)
     resp = _client().messages.create(
         model=model, max_tokens=16, system=SYSTEM,
-        messages=[{"role": "user", "content": PROMPT.format(src=text)}], **model_opts.gen_kwargs(model))
+        messages=[{"role": "user", "content": PROMPT.format(src=text, prop=prop)}],
+        **model_opts.gen_kwargs(model))
     out = resp.content[0].text.strip().lower()
     if "pass" in out:
         return None  # declining -> leave the deal where it is (Ben can mark passed himself)
@@ -158,9 +186,14 @@ def run(conn, svc, after=AFTER_FLOOR, log=print):
     if not threads:
         return s
     rows = conn.execute(
-        "SELECT id, address, status, raw_email_id, broker_email FROM listings "
-        "WHERE raw_email_id = ANY(%s) AND package_id IS NULL", (list(threads),)).fetchall()
-    for lid, addr, status, thread, broker_email in rows:
+        "SELECT id, address, city, status, raw_email_id, broker_email FROM listings "
+        "WHERE raw_email_id = ANY(%s) AND package_id IS NULL AND merged_into_id IS NULL",
+        (list(threads),)).fetchall()
+    per_thread = {}
+    for r in rows:
+        per_thread[r[4]] = per_thread.get(r[4], 0) + 1
+    texts = {}  # (thread, broker) -> Ben's sent text, fetched once per thread
+    for lid, addr, city, status, thread, broker_email in rows:
         s["checked"] += 1
         if status in TERMINAL:
             if _flag_once(conn, lid, status, log):
@@ -170,7 +203,15 @@ def run(conn, svc, after=AFTER_FLOOR, log=print):
             continue  # already at the top stage engagement can set; nothing to do, no AI call
         if not broker_email:
             continue  # no known counterparty: a reply cannot be attributed to the deal (Ben, 10/12)
-        stage = infer_stage(bens_sent_text(svc, thread, broker_email=broker_email))
+        if _blank(addr) or _blank(city):
+            continue  # can't tell which property Ben meant; leave it for review (12/9/26)
+        key = (thread, broker_email.lower())
+        if key not in texts:
+            texts[key] = bens_sent_text(svc, thread, broker_email=broker_email)
+        text = texts[key]
+        if per_thread[thread] > 1 and not mentions_property(text, addr):
+            continue  # multi-property thread and Ben never named this one (12/9/26)
+        stage = infer_stage(text, prop=f"{addr}, {city}")
         if not stage or RANK[stage] <= RANK.get(status, 0):
             continue  # no read, or would not move the deal forward
         freshness.set_status(conn, "listing", lid, stage,

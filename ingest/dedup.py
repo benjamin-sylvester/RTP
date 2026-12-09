@@ -143,6 +143,27 @@ def find_match(conn, cand):
             if best:
                 return best[0], "b:fuzzy_address", f"'{best[2]}' core_lev={best[1]}<= {thr}"
 
+    # (b2) city missing: the parser sometimes returns a street address with no city
+    # (12/3/26 backlog re-parse: '371 Manchester St' x6 inserted as city 'Unknown').
+    # Match house number + street core across every live row, and accept it only when
+    # exactly one property matches, so a common address ('12 Main St') never merges wrongly.
+    if cand.get("address") and not _blank(cand["address"]) and _blank(city):
+        cnum = _house_num(cand["address"])
+        ccore = _street_core(cand["address"])
+        if cnum and ccore:
+            rows = cur.execute(
+                "SELECT id, address, city FROM listings WHERE merged_into_id IS NULL "
+                "AND address IS NOT NULL AND address <> 'Unknown'").fetchall()
+            thr = max(1, round(len(ccore) * 0.2))
+            hits = [(lid, a, c) for lid, a, c in rows
+                    if _house_num(a) == cnum and _lev(ccore, _street_core(a)) <= thr]
+            known = [h for h in hits if not _blank(h[2])]
+            pick = known if known else hits   # prefer the row that has a real city
+            props = {(_house_num(a), _street_core(a), (c or "").lower()) for _, a, c in pick}
+            if len(props) == 1:
+                lid, a, c = min(pick)
+                return lid, "b2:address_no_city", f"'{a}', {c} (only match)"
+
     # (c) city + units + price/GSI within 5%. ONLY when at least one side is
     # addressless — two rows with real, DIFFERENT street addresses are different
     # properties (tiers a/b already catch same-address-different-sender). This
